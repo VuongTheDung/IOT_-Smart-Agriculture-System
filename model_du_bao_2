@@ -1,0 +1,116 @@
+import paho.mqtt.client as mqtt
+import json
+import pandas as pd
+import joblib
+import time
+
+# Load mô hình dự báo nhiệt độ và độ ẩm (MultiOutputRegressor)
+model = joblib.load("weather_humidity_model.pkl")
+expected_features = model.estimators_[0].feature_names_in_
+
+# ==== Cấu hình MQTT ====
+mosq_broker = "172.20.10.2"
+mosq_topic = "home/sensor/data"
+
+tb_broker = "mqtt.thingsboard.cloud"
+tb_port = 1883
+tb_token = "gEAXdTsT9w6IEDQdPuet"  
+tb_topic = "v1/devices/me/telemetry"
+
+# Kết nối Mosquitto
+mosq_client = mqtt.Client()
+
+# Kết nối ThingsBoard
+tb_client = mqtt.Client()
+tb_client.username_pw_set(tb_token)
+tb_client.connect(tb_broker, tb_port)
+tb_client.loop_start()
+
+def on_connect(client, userdata, flags, rc):
+    if rc == 0:
+        print("🟢 Kết nối Mosquitto thành công")
+        client.subscribe(mosq_topic)
+    else:
+        print("❌ Kết nối Mosquitto thất bại:", rc)
+
+def on_message(client, userdata, msg):
+    try:
+        payload = json.loads(msg.payload.decode())
+        temp = payload["temperature"]
+        humidity = payload["humidity"]
+
+        today = pd.Timestamp.now()
+        dayofyear = today.day_of_year
+        current_condition = "Mưa nhẹ"  # Dummy value
+
+        # Tạo DataFrame input cho model
+        new_data = pd.DataFrame([{
+            "avg_temp_c": temp,
+            "max_temp_c": temp + 2,
+            "min_temp_c": temp - 2,
+            "avg_humidity": humidity,
+            "dayofyear": dayofyear,
+            "condition_vi": current_condition
+        }])
+
+        # One-hot encoding điều kiện thời tiết
+        cond_dummies = pd.get_dummies(new_data["condition_vi"], prefix="cond")
+        new_data = pd.concat([new_data, cond_dummies], axis=1)
+        new_data.drop("condition_vi", axis=1, inplace=True)
+
+        # Bổ sung cột thiếu
+        for col in expected_features:
+            if col not in new_data.columns:
+                new_data[col] = 0
+
+        new_data = new_data[expected_features]
+
+        # Dự báo nhiệt độ và độ ẩm
+        predicted_temp, predicted_humidity = model.predict(new_data)[0]
+
+        # Dự báo điều kiện thời tiết
+        def get_weather_condition(temp, humidity):
+            if temp > 35:
+                return "Nắng gắt"
+            elif temp > 30 and humidity < 60:
+                return "Trời nắng"
+            elif 28 <= temp <= 34 and humidity < 50:
+                return "Trời quang đãng"
+            elif 25 <= temp <= 30 and 50 <= humidity <= 80:
+                return "Trời nhiều mây"
+            elif temp < 25 and 70 <= humidity <= 80:
+                return "Mưa nhẹ"
+            elif temp < 25 and 80 <= humidity <= 90:
+                return "Mưa vừa"
+            elif temp < 25 and humidity > 90:
+                return "Mưa to"
+            else:
+                return "Mây rải rác"
+
+        predicted_condition = get_weather_condition(predicted_temp, predicted_humidity)
+
+        # In ra terminal
+        print(f"🌡 Nhiệt độ hiện tại: {temp} °C | 💧 Độ ẩm: {humidity} %")
+        print(f"📈 Dự báo ngày mai: {predicted_temp:.2f} °C, {predicted_humidity:.2f} %")
+        print(f"🌦 Thời tiết dự báo: {predicted_condition}")
+
+        # Gửi lên ThingsBoard
+        forecast_payload = {
+            "predicted_temperature": round(predicted_temp, 2),
+            "predicted_humidity": round(predicted_humidity, 2),
+            "predicted_condition": predicted_condition
+        }
+
+        tb_client.publish(tb_topic, json.dumps(forecast_payload))
+        print("📤 Đã gửi dự báo lên ThingsBoard:", forecast_payload)
+
+    except Exception as e:
+        print("⚠️ Lỗi xử lý dữ liệu:", e)
+
+# Gắn callback
+mosq_client.on_connect = on_connect
+mosq_client.on_message = on_message
+mosq_client.connect(mosq_broker, 1883, 60)
+
+print("🟢 Đang chờ dữ liệu từ Mosquitto...")
+mosq_client.loop_forever()
